@@ -59,10 +59,9 @@ struct Worker
   }
 
   /**
-   * This function is for normal unblocking, when there is
-   * no risk that the worker might get deleted. This version
-   * is more performant, as the notified thread will not directly
-   * run into the locked mutex.
+   * Notifies after releasing the mutex, so the woken thread does not
+   * directly run into it. The caller must hold a reference to the
+   * worker, as the woken thread may return and drop its own.
    */
   void unblock()
   {
@@ -70,21 +69,6 @@ struct Worker
       std::unique_lock lk(mutex);
       wakeup = true;
     }
-    condition_variable.notify_one();
-  }
-
-  /*
-   * This function shall be used if there is a risk that the worker
-   * might get deleted after wakeup. This function is supposed to
-   * be used in the shutdown case.
-   * This function is less performant as the unblock function, as
-   * the notofied thread may be tempoarlily blocked again until the
-   * mutex is released.
-   */
-  void unblock_thread_safe()
-  {
-    std::unique_lock lk(mutex);
-    wakeup = true;
     condition_variable.notify_one();
   }
 };
@@ -101,7 +85,9 @@ struct Worker
 struct WorkerQueue
 {
   std::mutex workers_mutex;
-  std::deque<Worker *> workers;
+  // Shared, so that whoever pops a worker can still unblock it after
+  // dropping workers_mutex, even if the worker's thread returns first.
+  std::deque<std::shared_ptr<Worker>> workers;
 
   bool release_workers = false;
 
@@ -109,13 +95,13 @@ struct WorkerQueue
    * Removes and returns the most recently blocked worker, or nullptr
    * if no worker is blocked.
    */
-  Worker * pop_blocked_worker_thread()
+  std::shared_ptr<Worker> pop_blocked_worker_thread()
   {
     if(workers.empty()) {
       // no threads available
       return nullptr;
     }
-    Worker * worker = workers.front();
+    std::shared_ptr<Worker> worker = std::move(workers.front());
     workers.pop_front();
     return worker;
   }
@@ -124,7 +110,7 @@ struct WorkerQueue
    * Registers the worker as blocked. Returns false if the queue was
    * released and the worker must not block.
    */
-  bool push_blocked_worker_thread(Worker * worker)
+  bool push_blocked_worker_thread(const std::shared_ptr<Worker> & worker)
   {
     if(release_workers) {
       return false;
@@ -138,7 +124,7 @@ struct WorkerQueue
    * Needed for timed blocks, where the worker may wake up on its own
    * without anyone having removed it from the queue.
    */
-  void remove_worker_thread(Worker * worker)
+  void remove_worker_thread(const std::shared_ptr<Worker> & worker)
   {
     auto it = std::find(workers.begin(), workers.end(), worker);
     if(it != workers.end()) {
@@ -151,9 +137,9 @@ struct WorkerQueue
    * released. Returns the removed workers, the caller must unblock them
    * after dropping the lock.
    */
-  std::deque<Worker *> release_all_worker_threads()
+  std::deque<std::shared_ptr<Worker>> release_all_worker_threads()
   {
-    std::deque<Worker *> cpy;
+    std::deque<std::shared_ptr<Worker>> cpy;
     cpy.swap(workers);
     release_workers = true;
     return cpy;
@@ -489,7 +475,7 @@ private:
    */
   void unblock_one_worker_thread()
   {
-    Worker * worker = nullptr;
+    std::shared_ptr<Worker> worker;
     {
       std::scoped_lock l(ready_callback_groups_mutex, worker_queue.workers_mutex);
       if(worker_checking_for_work) {
@@ -511,7 +497,7 @@ private:
    * can be lost in between. Returns immediately if work showed up,
    * or if the worker queue was released.
    */
-  void block_worker_thread(Worker * worker)
+  void block_worker_thread(const std::shared_ptr<Worker> & worker)
   {
     if(!prepare_and_enqueue_worker(worker)) {
       return;
@@ -519,27 +505,30 @@ private:
     worker->block();
   }
 
-  void block_worker_thread_for(Worker * worker, std::chrono::nanoseconds timeout)
+  void block_worker_thread_for(
+    const std::shared_ptr<Worker> & worker,
+    std::chrono::nanoseconds timeout)
   {
     if(!prepare_and_enqueue_worker(worker)) {
       return;
     }
     worker->block_for(timeout);
-    // on timeout the worker is still in the queue, remove it, as the
-    // worker may not be valid any more after this call
+    // on timeout the worker is still in the queue, remove it, otherwise
+    // unblock_one_worker_thread() could hand work to a worker that is no
+    // longer waiting for it
     std::lock_guard lk(worker_queue.workers_mutex);
     worker_queue.remove_worker_thread(worker);
   }
 
   void release_all_worker_threads()
   {
-    std::deque<Worker *> workers;
+    std::deque<std::shared_ptr<Worker>> workers;
     {
       std::lock_guard lk(worker_queue.workers_mutex);
       workers = worker_queue.release_all_worker_threads();
     }
-    for(Worker * worker : workers) {
-      worker->unblock_thread_safe();
+    for(const std::shared_ptr<Worker> & worker : workers) {
+      worker->unblock();
     }
   }
 
@@ -551,7 +540,7 @@ protected:
    * Returns true if the worker was enqueued and shall block.
    * Returns false if there is work pending or the queue was released.
    */
-  bool prepare_and_enqueue_worker(Worker * worker)
+  bool prepare_and_enqueue_worker(const std::shared_ptr<Worker> & worker)
   {
     worker->prepare_block();
     std::scoped_lock l(ready_callback_groups_mutex, worker_queue.workers_mutex);
